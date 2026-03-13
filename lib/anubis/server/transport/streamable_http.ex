@@ -316,12 +316,9 @@ defmodule Anubis.Server.Transport.StreamableHTTP do
       active_tasks: %{},
       # keepalive
       keepalive_interval: opts.keepalive_interval,
-      keepalive_enabled: opts.keepalive
+      keepalive_enabled: opts.keepalive,
+      keepalive_timer: nil
     }
-
-    if should_keepalive?(state) do
-      schedule_keepalive(state.keepalive_interval)
-    end
 
     Logger.metadata(mcp_transport: :streamable_http, mcp_server: server)
 
@@ -343,6 +340,7 @@ defmodule Anubis.Server.Transport.StreamableHTTP do
   def handle_call({:register_sse_handler, session_id, pid}, _from, state) do
     ref = Process.monitor(pid)
 
+    was_empty = Enum.empty?(state.sse_handlers)
     sse_handlers = Map.put(state.sse_handlers, session_id, {pid, ref})
 
     Logging.transport_event("sse_handler_registered", %{
@@ -350,7 +348,10 @@ defmodule Anubis.Server.Transport.StreamableHTTP do
       handler_pid: inspect(pid)
     })
 
-    {:reply, :ok, %{state | sse_handlers: sse_handlers}}
+    state = %{state | sse_handlers: sse_handlers}
+    state = if was_empty and state.keepalive_enabled, do: ensure_keepalive(state), else: state
+
+    {:reply, :ok, state}
   end
 
   @impl GenServer
@@ -489,7 +490,10 @@ defmodule Anubis.Server.Transport.StreamableHTTP do
           state.sse_handlers
       end
 
-    {:noreply, %{state | sse_handlers: sse_handlers}}
+    state = %{state | sse_handlers: sse_handlers}
+    state = maybe_cancel_keepalive(state)
+
+    {:noreply, state}
   end
 
   @impl GenServer
@@ -584,7 +588,10 @@ defmodule Anubis.Server.Transport.StreamableHTTP do
       Logging.transport_event("sse_handler_down", %{reason: inspect(reason)})
     end
 
-    {:noreply, %{state | sse_handlers: sse_handlers}}
+    state = %{state | sse_handlers: sse_handlers}
+    state = maybe_cancel_keepalive(state)
+
+    {:noreply, state}
   end
 
   def handle_info(:send_keepalive, state) do
@@ -592,11 +599,12 @@ defmodule Anubis.Server.Transport.StreamableHTTP do
       send(pid, :sse_keepalive)
     end
 
-    if should_keepalive?(state) do
-      schedule_keepalive(state.keepalive_interval)
+    if not Enum.empty?(state.sse_handlers) and state.keepalive_enabled do
+      timer = schedule_keepalive(state.keepalive_interval)
+      {:noreply, %{state | keepalive_timer: timer}}
+    else
+      {:noreply, %{state | keepalive_timer: nil}}
     end
-
-    {:noreply, state}
   end
 
   def handle_info(msg, state) do
@@ -619,7 +627,17 @@ defmodule Anubis.Server.Transport.StreamableHTTP do
     Process.send_after(self(), :send_keepalive, interval)
   end
 
-  defp should_keepalive?(state) do
-    state.keepalive_enabled and not Enum.empty?(state.sse_handlers)
+  defp ensure_keepalive(%{keepalive_timer: nil} = state) do
+    timer = schedule_keepalive(state.keepalive_interval)
+    %{state | keepalive_timer: timer}
   end
+
+  defp ensure_keepalive(state), do: state
+
+  defp maybe_cancel_keepalive(%{sse_handlers: handlers} = state) when map_size(handlers) == 0 do
+    if state.keepalive_timer, do: Process.cancel_timer(state.keepalive_timer)
+    %{state | keepalive_timer: nil}
+  end
+
+  defp maybe_cancel_keepalive(state), do: state
 end
